@@ -15,7 +15,7 @@ import { getEventListeners } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { apply, Config } from './lib/host.mjs';
+import { apply, Config, publishTemp } from './lib/host.mjs';
 import { httpGet } from './lib/http.mjs';
 
 const TITLE = 'Molecular structure of nucleic acids: A structure for deoxyribose nucleic acid';
@@ -178,6 +178,47 @@ assert.deepEqual(await listDir(), [
 	const base = c.path.split(/[\\/]/).pop();
 	assert.ok(Buffer.byteLength(base, 'utf8') <= 255, `file name must fit a 255-byte component: ${Buffer.byteLength(base, 'utf8')}`);
 	await rm(cjkTmp, { recursive: true, force: true });
+}
+
+
+// ── 8) publishTemp: copyFile fallback for unsupported hard links ─────────────
+{
+	const pubTmp = await mkdtemp(join(tmpdir(), 'scihub-it-publish-'));
+	try {
+		const tmpFile = join(pubTmp, 'source.tmp');
+		const bytes = Buffer.from('%PDF-1.4 publishTemp fallback payload');
+		const { writeFile } = await import('node:fs/promises');
+		await writeFile(tmpFile, bytes);
+
+		// Test A: EPERM from link → retry via the real copyFile, bytes preserved.
+		const targetA = join(pubTmp, 'target-a.pdf');
+		await publishTemp(tmpFile, targetA, {
+			linkImpl: async () => { const e = new Error('hard link unsupported'); e.code = 'EPERM'; throw e; },
+			copyImpl: (await import('node:fs/promises')).copyFile,
+		});
+		assert.equal((await readFile(targetA)).equals(bytes), true, 'EPERM falls back to copyFile with identical bytes');
+
+		// Test B: EEXIST propagates unchanged and the copy spy is never called.
+		const targetB = join(pubTmp, 'target-b.pdf');
+		await writeFile(targetB, Buffer.from('original'));
+		let copySpyCalled = false;
+		await assert.rejects(
+			() => publishTemp(tmpFile, targetB, {
+				linkImpl: async () => { const e = new Error('exists'); e.code = 'EEXIST'; throw e; },
+				copyImpl: async () => { copySpyCalled = true; },
+			}),
+			(err) => err && err.code === 'EEXIST',
+			'EEXIST must propagate unchanged'
+		);
+		assert.equal(copySpyCalled, false, 'copyFile must NOT be called on EEXIST');
+
+		// Test C: default path (real hard link) still works.
+		const targetC = join(pubTmp, 'target-c.pdf');
+		await publishTemp(tmpFile, targetC);
+		assert.equal((await readFile(targetC)).equals(bytes), true, 'default link path still publishes identical bytes');
+	} finally {
+		await rm(pubTmp, { recursive: true, force: true });
+	}
 }
 
 server.close();
