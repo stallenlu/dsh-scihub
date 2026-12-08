@@ -22,6 +22,9 @@ const { MetaError, detectFormat, readMeta } = ebookmeta;
 // Task 2 exports are intentionally resolved through the namespace so that the
 // RED phase reports clean "missing feature" assertions instead of a link error.
 const { writeMeta, renameByMeta } = ebookmeta;
+// Task 3 exports are resolved through the namespace so RED reports a clean
+// missing-feature assertion instead of an ESM link error.
+const { computeCrc32, fallbackCrc32 } = ebookmeta;
 
 /* ------------------------------------------------------------------ *
  * Small, standards-shaped ZIP writer (EPUB is a ZIP container).
@@ -430,6 +433,21 @@ async function runSuite() {
     // No temp files left in the main fixture directory either.
     assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith('.tmp')), [],
       'no .tmp files may remain after all writes');
+
+    // Task 3: pure-JS CRC32 fallback for Node 22.0/22.1 (U1).
+    // Pin both the selected implementation and the fallback branch itself:
+    // on Node v24 the native zlib.crc32 exists, so without a direct fallback
+    // assertion the fallback path would never be exercised by this suite.
+    assert.equal(typeof computeCrc32, 'function', 'computeCrc32 must be exported');
+    assert.equal(typeof fallbackCrc32, 'function', 'fallbackCrc32 must be exported');
+    assert.equal(computeCrc32(Buffer.from('123456789')), 0xCBF43926,
+      'computeCrc32("123456789") must equal the standard CRC32 vector');
+    assert.equal(computeCrc32(Buffer.alloc(0)), 0,
+      'computeCrc32(empty buffer) must equal 0');
+    assert.equal(fallbackCrc32(Buffer.from('123456789')), 0xCBF43926,
+      'fallbackCrc32("123456789") must equal the standard CRC32 vector');
+    assert.equal(fallbackCrc32(Buffer.alloc(0)), 0,
+      'fallbackCrc32(empty buffer) must equal 0');
 
     console.log('test-ebookmeta: ALL PASS');
   } finally {
