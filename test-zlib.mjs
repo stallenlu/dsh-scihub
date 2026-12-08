@@ -1090,4 +1090,27 @@ assert.equal(STATUS_QUOTA_EXHAUSTED, 'quota_exhausted');
 	}
 }
 
+// ── U2/T4: comma-separated ZLIB_DOMAIN resolves to the first valid domain ─────
+{
+	// Dynamic import keeps this block append-only; the export itself is under test.
+	const api = await import('./lib/zlib-api.mjs');
+	const firstValidDomain = api.firstValidDomain;
+	assert.equal(typeof firstValidDomain, 'function', 'firstValidDomain must be exported');
+	assert.equal(firstValidDomain('https://a.example,https://b.example'), 'https://a.example', 'two URLs: first wins');
+	assert.equal(firstValidDomain('bad,,https://b.example'), 'https://b.example', 'malformed and empty segments are skipped');
+	assert.equal(firstValidDomain(''), '', 'empty value yields an empty domain');
+}
+
+// ── U2/T4 integration: getSession uses the first domain (cookie path, no network) ─
+await temporaryEnv(
+	{
+		ZLIB_DOMAIN: 'https://a.example,https://b.example',
+		ZLIB_COOKIE: `remix_userid=${FAKE_USERID}; remix_userkey=${FAKE_USERKEY}`,
+	},
+	async () => {
+		const session = await getSession();
+		assert.equal(session.domain, 'https://a.example', 'getSession domain is first comma-separated entry, not a concatenation');
+	}
+);
+
 console.log('test-zlib: ALL PASS');
