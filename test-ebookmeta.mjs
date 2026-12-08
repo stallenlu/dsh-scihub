@@ -10,7 +10,7 @@
  * Node built-ins only. No network, no credentials, no child_process.
  */
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,6 +25,9 @@ const { writeMeta, renameByMeta } = ebookmeta;
 // Task 3 exports are resolved through the namespace so RED reports a clean
 // missing-feature assertion instead of an ESM link error.
 const { computeCrc32, fallbackCrc32 } = ebookmeta;
+// Task 6 (U4) export is resolved through the namespace so RED reports a clean
+// missing-feature assertion instead of an ESM link error.
+const { atomicReplace } = ebookmeta;
 
 /* ------------------------------------------------------------------ *
  * Small, standards-shaped ZIP writer (EPUB is a ZIP container).
@@ -448,6 +451,71 @@ async function runSuite() {
       'fallbackCrc32("123456789") must equal the standard CRC32 vector');
     assert.equal(fallbackCrc32(Buffer.alloc(0)), 0,
       'fallbackCrc32(empty buffer) must equal 0');
+
+    // Task 6 (U4): bounded rename retry on locked Windows targets.
+    // A) EPERM twice then success: retry converges, target updated, no temp left.
+    const retryDirA = join(dir, 'retry-a');
+    mkdirSync(retryDirA);
+    const targetA = join(retryDirA, 'target.bin');
+    writeFileSync(targetA, 'original bytes');
+    let callsA = 0;
+    const renameA = (tmp, dest) => {
+      callsA++;
+      if (callsA <= 2) {
+        const err = new Error('simulated Windows lock');
+        err.code = 'EPERM';
+        throw err;
+      }
+      renameSync(tmp, dest); // real move on the successful attempt
+    };
+    await atomicReplace(targetA, Buffer.from('new bytes'), { renameImpl: renameA, retries: 3, delayMs: 1 });
+    assert.equal(callsA, 3, 'renameImpl must be called exactly 3 times (2 retries then success)');
+    assert.equal(readFileSync(targetA, 'utf8'), 'new bytes', 'target must carry the new bytes');
+    assert.deepEqual(readdirSync(retryDirA).filter((n) => n.endsWith('.tmp')), [],
+      'no temp may remain on success');
+
+    // B) Exhausted retries: last EPERM is rethrown, temp gone, original untouched.
+    const retryDirB = join(dir, 'retry-b');
+    mkdirSync(retryDirB);
+    const targetB = join(retryDirB, 'target.bin');
+    writeFileSync(targetB, 'original bytes');
+    let callsB = 0;
+    const renameB = () => {
+      callsB++;
+      const err = new Error('simulated Windows lock');
+      err.code = 'EPERM';
+      throw err;
+    };
+    await assert.rejects(
+      atomicReplace(targetB, Buffer.from('replacement bytes'), { renameImpl: renameB, retries: 2, delayMs: 1 }),
+      (err) => err.code === 'EPERM',
+      'EPERM must be rethrown after retries are exhausted'
+    );
+    assert.equal(callsB, 3, 'initial attempt + 2 retries = 3 calls');
+    assert.equal(readFileSync(targetB, 'utf8'), 'original bytes', 'original target bytes must survive');
+    assert.deepEqual(readdirSync(retryDirB).filter((n) => n.endsWith('.tmp')), [],
+      'no temp may remain on failure');
+
+    // C) Non-retryable error: thrown immediately, no retry, no temp left.
+    const retryDirC = join(dir, 'retry-c');
+    mkdirSync(retryDirC);
+    const targetC = join(retryDirC, 'target.bin');
+    writeFileSync(targetC, 'original bytes');
+    let callsC = 0;
+    const renameC = () => {
+      callsC++;
+      const err = new Error('simulated access denied');
+      err.code = 'EACCES';
+      throw err;
+    };
+    await assert.rejects(
+      atomicReplace(targetC, Buffer.from('replacement bytes'), { renameImpl: renameC }),
+      (err) => err.code === 'EACCES',
+      'EACCES must be rethrown immediately'
+    );
+    assert.equal(callsC, 1, 'non-retryable errors must not be retried');
+    assert.deepEqual(readdirSync(retryDirC).filter((n) => n.endsWith('.tmp')), [],
+      'no temp may remain on non-retryable failure');
 
     console.log('test-ebookmeta: ALL PASS');
   } finally {
