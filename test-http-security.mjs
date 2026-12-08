@@ -14,7 +14,7 @@ import { resolve } from 'node:path';
 const httpUrl = pathToFileURL(resolve('lib/http.mjs')).href;
 const zlibUrl = pathToFileURL(resolve('lib/zlib-api.mjs')).href;
 const { sanitizeRedirectOptions, isForeignRedirect, httpGet } = await import(httpUrl);
-const { STATUS_DOMAIN_UNREACHABLE, STATUS_ERROR, ZlibError } = await import(zlibUrl);
+const { STATUS_DOMAIN_UNREACHABLE, STATUS_ERROR, ZlibError, eapiRequest } = await import(zlibUrl);
 
 async function run() {
 	// Test A: cross-host 302 strips credential headers, keeps benign ones,
@@ -91,7 +91,58 @@ async function run() {
 	assert.equal(isForeignRedirect('https://Example.COM/a', 'https://mirror.example.test/b'), true, 'different hosts → foreign');
 	assert.equal(isForeignRedirect('https://Example.COM/a', 'https://example.com/b'), false, 'case-insensitive same host → not foreign');
 
-	// Test C (pure): the classified ZlibError contract for a foreign redirect.
+	// Test C: runtime eapiRequest foreign-redirect refusal. The fake server
+	// listens on 127.0.0.1; the 302 points at this machine's hostname, which
+	// resolves locally but is a different URL.host (and is not a private host
+	// per isPrivateHost), so the redirect passes assertSafeDerivedUrl and
+	// reaches the real eapiRequest guard - fully offline.
+	{
+		const seen = [];
+		const server = http.createServer((req, res) => {
+			seen.push(req.url);
+			if (req.url === '/start-foreign') {
+				// Machine hostname: not private per isPrivateHost(), resolves locally,
+				// and URL.host differs from 127.0.0.1 - a genuine foreign redirect.
+				res.writeHead(302, { location: `http://${(process.env.COMPUTERNAME || 'localhost').toLowerCase()}:${server.address().port}/landing` });
+				res.end();
+				return;
+			}
+			if (req.url === '/start-same') {
+				res.writeHead(302, { location: '/landing' });
+				res.end();
+				return;
+			}
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({ success: 1 }));
+		});
+		// Bind all interfaces: if COMPUTERNAME resolves to a LAN IP, the
+		// foreign redirect must still reach this same fake server.
+		const port = await new Promise((done) => server.listen(0, () => done(server.address().port)));
+		const env = { ZLIB_DOMAIN: `http://127.0.0.1:${port}` };
+		try {
+			await assert.rejects(
+				() => eapiRequest('GET', '/start-foreign', { auth: false, env }),
+				(error) => {
+					assert.equal(error.name, 'ZlibError', 'C: eapiRequest throws a ZlibError');
+					assert.equal(error.status, STATUS_DOMAIN_UNREACHABLE, 'C: foreign redirect classified as domain_unreachable');
+					assert.equal(error.message, 'Z-Library 响应跳转到其它域名，已拒绝请求。', 'C: exact Chinese refusal message');
+					assert.ok(!error.message.includes((process.env.COMPUTERNAME || 'localhost').toLowerCase()), 'C: refusal message leaks no host/URL');
+					return true;
+				}
+			);
+			assert.deepEqual(seen, ['/start-foreign', '/landing'], 'C: redirect followed, then eapiRequest refused before parse');
+			// Counterpart: a same-host 302 is legitimate and must NOT be refused.
+			seen.length = 0;
+			const response = await eapiRequest('GET', '/start-same', { auth: false, env });
+			assert.equal(response.httpStatus, 200, 'C: same-host 302 resolves normally');
+			assert.equal(response.ok, true, 'C: same-host JSON envelope parsed');
+			assert.deepEqual(seen, ['/start-same', '/landing'], 'C: same-host redirect followed');
+		} finally {
+			await new Promise((done) => server.close(done));
+		}
+	}
+
+	// Pure ZlibError contract: the classified error carries no URL/query.
 	{
 		const error = new ZlibError('Z-Library 响应跳转到其它域名，已拒绝请求。', STATUS_DOMAIN_UNREACHABLE);
 		assert.equal(error.status, STATUS_DOMAIN_UNREACHABLE, 'C: foreign redirect uses STATUS_DOMAIN_UNREACHABLE');
