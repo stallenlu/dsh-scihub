@@ -13,7 +13,7 @@ import { resolve } from 'node:path';
 
 const httpUrl = pathToFileURL(resolve('lib/http.mjs')).href;
 const zlibUrl = pathToFileURL(resolve('lib/zlib-api.mjs')).href;
-const { sanitizeRedirectOptions, isForeignRedirect, httpGet } = await import(httpUrl);
+const { sanitizeRedirectOptions, isForeignRedirect, httpGet, isPrivateHost, assertSafeDerivedUrl } = await import(httpUrl);
 const { STATUS_DOMAIN_UNREACHABLE, STATUS_ERROR, ZlibError, eapiRequest } = await import(zlibUrl);
 
 async function run() {
@@ -194,6 +194,20 @@ async function run() {
 		} finally {
 			await new Promise((done) => server.close(done));
 		}
+	}
+
+	// Test S2: IPv4-mapped IPv6 SSRF bypass. The hex form [::ffff:7f00:1] is
+	// 127.0.0.1 and [::ffff:a00:1] is 10.0.0.1; both must be treated private.
+	{
+		assert.equal(isPrivateHost('[::ffff:7f00:1]'), true, 'S2: hex-mapped loopback is private');
+		assert.equal(isPrivateHost('[::ffff:a00:1]'), true, 'S2: hex-mapped private 10.0.0.1 is private');
+		assert.equal(isPrivateHost('::ffff:127.0.0.1'), true, 'S2: dotted mapped loopback stays private (regression)');
+		assert.equal(isPrivateHost('[2606:4700::1111]'), false, 'S2: genuinely public IPv6 stays public');
+		assert.throws(
+			() => assertSafeDerivedUrl('http://[::ffff:7f00:1]/x.pdf', 'public.example.com'),
+			/local network/,
+			'S2: derived URL into hex-mapped loopback is refused'
+		);
 	}
 }
 
