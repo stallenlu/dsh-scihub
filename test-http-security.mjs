@@ -1,0 +1,153 @@
+/**
+ * Offline security regression for redirect credential stripping (S1).
+ * Run directly: node test-http-security.mjs
+ * Importing this file must NOT run assertions (import-direct guard below).
+ *
+ * Windows ESM: use pathToFileURL(resolve('lib/http.mjs')).href — a bare
+ * D:/... absolute path does not load as an ESM specifier on Windows.
+ */
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { resolve } from 'node:path';
+
+const httpUrl = pathToFileURL(resolve('lib/http.mjs')).href;
+const zlibUrl = pathToFileURL(resolve('lib/zlib-api.mjs')).href;
+const { sanitizeRedirectOptions, isForeignRedirect, httpGet } = await import(httpUrl);
+const { STATUS_DOMAIN_UNREACHABLE, STATUS_ERROR, ZlibError } = await import(zlibUrl);
+
+async function run() {
+	// Test A: cross-host 302 strips credential headers, keeps benign ones,
+	// forces GET and drops the body. Input must not be mutated.
+	{
+		const original = {
+			method: 'POST',
+			headers: {
+				'x-secret': 'SUPERSECRET',
+				cookie: 'remix_userkey=LEAKME',
+				authorization: 'Bearer X',
+				'proxy-authorization': 'Basic YWJj',
+				'remix-userid': '42',
+				'remix-userkey': 'k',
+				'user-agent': 'ua',
+				accept: '*/*',
+				'accept-language': 'en-US',
+				referer: 'https://example.test/start',
+			},
+			body: 'hello=world',
+		};
+		const result = sanitizeRedirectOptions(original, { sameHost: false, status: 302 });
+		for (const key of ['x-secret', 'cookie', 'authorization', 'proxy-authorization', 'remix-userid', 'remix-userkey']) {
+			assert.equal(result.headers[key], undefined, `A: ${key} must be stripped across hosts`);
+		}
+		assert.equal(result.headers['user-agent'], 'ua', 'A: user-agent preserved');
+		assert.equal(result.headers.accept, '*/*', 'A: accept preserved');
+		assert.equal(result.headers['accept-language'], 'en-US', 'A: accept-language preserved');
+		assert.equal(result.headers.referer, 'https://example.test/start', 'A: referer preserved');
+		assert.equal(result.method, 'GET', 'A: 302 forced to GET');
+		assert.equal(result.body, undefined, 'A: 302 dropped body');
+		assert.equal(original.method, 'POST', 'A: input options not mutated (method)');
+		assert.equal(original.body, 'hello=world', 'A: input options not mutated (body)');
+		assert.equal(original.headers.cookie, 'remix_userkey=LEAKME', 'A: input headers not mutated');
+	}
+
+	// Test A2: same-host 302 keeps credentials (legitimate), still downgrades to GET.
+	{
+		const result = sanitizeRedirectOptions(
+			{ method: 'POST', headers: { 'x-secret': 's', cookie: 'c', 'remix-userid': '42', 'user-agent': 'ua' }, body: 'a=1' },
+			{ sameHost: true, status: 302 }
+		);
+		assert.equal(result.headers['x-secret'], 's', 'A2: x-secret preserved on same host');
+		assert.equal(result.headers.cookie, 'c', 'A2: cookie preserved on same host');
+		assert.equal(result.headers['remix-userid'], '42', 'A2: remix-userid preserved on same host');
+		assert.equal(result.method, 'GET', 'A2: 302 forced to GET');
+		assert.equal(result.body, undefined, 'A2: 302 dropped body');
+	}
+
+	// Test A3: cross-host 307 strips credentials but keeps method/body.
+	{
+		const result = sanitizeRedirectOptions(
+			{ method: 'POST', headers: { 'x-secret': 's', cookie: 'c' }, body: 'a=1' },
+			{ sameHost: false, status: 307 }
+		);
+		assert.equal(result.headers['x-secret'], undefined, 'A3: x-secret stripped on 307 cross-host');
+		assert.equal(result.headers.cookie, undefined, 'A3: cookie stripped on 307 cross-host');
+		assert.equal(result.method, 'POST', 'A3: 307 keeps POST');
+		assert.equal(result.body, 'a=1', 'A3: 307 keeps body');
+	}
+
+	// Test A4: 308 behaves like 307 (method/body preserved, credentials stripped).
+	{
+		const result = sanitizeRedirectOptions(
+			{ method: 'POST', headers: { 'x-custom': 'v' }, body: 'a=1' },
+			{ sameHost: false, status: 308 }
+		);
+		assert.equal(result.headers['x-custom'], undefined, 'A4: x-* stripped on 308 cross-host');
+		assert.equal(result.method, 'POST', 'A4: 308 keeps POST');
+		assert.equal(result.body, 'a=1', 'A4: 308 keeps body');
+	}
+
+	// Pure host comparison: different hosts true; same host different case false.
+	assert.equal(isForeignRedirect('https://Example.COM/a', 'https://mirror.example.test/b'), true, 'different hosts → foreign');
+	assert.equal(isForeignRedirect('https://Example.COM/a', 'https://example.com/b'), false, 'case-insensitive same host → not foreign');
+
+	// Test C (pure): the classified ZlibError contract for a foreign redirect.
+	{
+		const error = new ZlibError('Z-Library 响应跳转到其它域名，已拒绝请求。', STATUS_DOMAIN_UNREACHABLE);
+		assert.equal(error.status, STATUS_DOMAIN_UNREACHABLE, 'C: foreign redirect uses STATUS_DOMAIN_UNREACHABLE');
+		assert.notEqual(error.status, STATUS_ERROR, 'C: not a generic error');
+		assert.ok(!error.message.includes('http'), 'C: message carries no URL/query/credential detail');
+	}
+
+	// Test B: integration — same-host 302 must downgrade to GET and drop the body,
+	// while retaining same-host custom headers. Loopback is intentional: a
+	// cross-host loopback redirect would trip assertSafeDerivedUrl first.
+	{
+		const seen = [];
+		const server = http.createServer((req, res) => {
+			const chunks = [];
+			req.on('data', (chunk) => chunks.push(chunk));
+			req.on('end', () => {
+				seen.push({
+					url: req.url,
+					method: req.method,
+					xSecret: req.headers['x-secret'] || null,
+					cookie: req.headers.cookie || null,
+					body: Buffer.concat(chunks).toString('utf8'),
+				});
+				if (req.url === '/start') {
+					res.writeHead(302, { location: '/leak' });
+					res.end();
+					return;
+				}
+				res.writeHead(200, { 'content-type': 'text/plain' });
+				res.end('OK');
+			});
+		});
+		const port = await new Promise((done) => server.listen(0, '127.0.0.1', () => done(server.address().port)));
+		try {
+			const response = await httpGet(`http://127.0.0.1:${port}/start`, {
+				method: 'POST',
+				headers: { 'x-secret': 'SUPERSECRET', cookie: 'remix_userkey=LEAKME' },
+				body: 'hello=world',
+			});
+			assert.equal(response.status, 200, 'B: final response status 200');
+			assert.equal(response.body.toString('utf8'), 'OK', 'B: final body is the /leak response');
+			assert.equal(seen.length, 2, 'B: both /start and /leak were hit');
+			assert.equal(seen[0].method, 'POST', 'B: /start received the original POST');
+			assert.equal(seen[0].body, 'hello=world', 'B: /start received the original body');
+			assert.equal(seen[1].method, 'GET', 'B: /leak received GET, not replayed POST');
+			assert.equal(seen[1].xSecret, 'SUPERSECRET', 'B: same-host x-secret retained');
+			assert.equal(seen[1].cookie, 'remix_userkey=LEAKME', 'B: same-host cookie retained');
+			assert.equal(seen[1].body, '', 'B: /leak received no replayed body');
+		} finally {
+			await new Promise((done) => server.close(done));
+		}
+	}
+}
+
+// Import-direct guard: importing this module for its helpers must not execute tests.
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+	await run();
+	console.log('test-http-security: ALL PASS');
+}
