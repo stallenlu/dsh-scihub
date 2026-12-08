@@ -152,7 +152,7 @@ async function runDocAssertions() {
 	assert.match(zh.meta.description, /元数据/, 'zh locale description must mention metadata');
 
 	// package version and the four new test files
-	assert.equal(pkg.version, '0.6.1', 'package.json version must be 0.6.1');
+	assert.equal(pkg.version, '0.6.2', 'package.json version must be 0.6.2');
 	for (const file of [
 		'test-ebookmeta.mjs', 'test-metasource.mjs',
 		'test-zlib-meta.mjs', 'test-zlib-meta-tools.mjs',
@@ -166,4 +166,25 @@ async function runDocAssertions() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	await runDocAssertions();
+}
+// ── Task 7: 0.6.2 release-prep doc assertions (APPEND-ONLY) ─────────────
+async function runReleaseAssertions() {
+	const { readFileSync } = await import('node:fs');
+	const root = new URL('.', import.meta.url);
+	const read = (rel) => readFileSync(new URL(rel, root), 'utf8');
+
+	const readme = read('README.md');
+	const pkg = JSON.parse(read('package.json'));
+
+	assert.equal(pkg.version, '0.6.2', 'package.json version must be 0.6.2');
+	assert.ok(readme.includes('0.6.2'), 'README must mention current release 0.6.2');
+	assert.ok(readme.includes('Node.js ≥ 22'), 'README must carry a Node.js ≥ 22 runtime note');
+	assert.ok(Array.isArray(pkg.files) && pkg.files.includes('test-http-security.mjs'),
+		'package.json files must include test-http-security.mjs');
+
+	console.log('test-zlib-meta-tools: release assertions ALL PASS');
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	await runReleaseAssertions();
 }

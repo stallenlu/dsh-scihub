@@ -1,6 +1,6 @@
 {
   "name": "dsh-scihub",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/stallenlu/dsh-scihub.git"
@@ -34,6 +34,7 @@
     "test-refresh.mjs",
     "test-zlib.mjs",
     "test-http-methods.mjs",
+    "test-http-security.mjs",
     "test-ebookmeta.mjs",
     "test-metasource.mjs",
     "test-zlib-meta.mjs",
